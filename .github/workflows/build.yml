@@ -10,6 +10,12 @@ jobs:
           git clone https://github.com/RusJJ/AndroidModLoader aml
           git -C aml checkout 69451dcf99c00b25a666e40cebf990551bb6d145
 
+      - name: Ambil pembaca PNG
+        run: |
+          git clone https://github.com/nothings/stb stb
+          git -C stb checkout 21866938dc8288aec83f31bb02e655a0d3847cd7
+          cp stb/stb_image.h aml/
+
       - name: Tulis kode plugin
         run: |
           cat > aml/plugin.cpp <<'CPP'
@@ -21,8 +27,12 @@ jobs:
           #include <stdint.h>
           #include <string>
           #include <vector>
+          #include <map>
+          #define STB_IMAGE_IMPLEMENTATION
+          #define STBI_ONLY_PNG
+          #include "stb_image.h"
 
-          MYMOD(net.sgs.modloader, SGS ModLoader, 0.6, SGS)
+          MYMOD(net.sgs.modloader, SGS ModLoader, 0.8, SGS)
 
           struct Item { std::string path, name; uint32_t size; };
           #pragma pack(push, 1)
@@ -34,6 +44,224 @@ jobs:
           // Game mengambil nama database tekstur dari teks setelah '\\' (di sini: gta3)
           static const char* IMG  = "modloader\\gta3.img"; // nama untuk game
           static const char* DISK = "modloader/gta3.img";  // nama file asli
+
+          // ===== Pembaca tekstur: PNG dan TXD PC (D3D8/D3D9) =====
+          struct Tex { int w = 0, h = 0; std::vector<uint8_t> px; void* rw = NULL; };
+          static std::map<std::string, Tex> texs;
+
+          static std::string Lower(std::string s) { for(char& c : s) c = tolower((unsigned char)c); return s; }
+          static uint32_t U32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; }
+          static uint16_t U16(const uint8_t* p) { uint16_t v; memcpy(&v, p, 2); return v; }
+
+          static void Color16(uint16_t c, int fmt, uint8_t* o) // 565, 1555, 4444 -> RGBA
+          {
+              if(fmt == 565)       { o[0] = (c >> 11) * 255 / 31; o[1] = ((c >> 5) & 63) * 255 / 63; o[2] = (c & 31) * 255 / 31; o[3] = 255; }
+              else if(fmt == 1555) { o[0] = ((c >> 10) & 31) * 255 / 31; o[1] = ((c >> 5) & 31) * 255 / 31; o[2] = (c & 31) * 255 / 31; o[3] = (c & 0x8000) ? 255 : 0; }
+              else                 { o[0] = ((c >> 8) & 15) * 17; o[1] = ((c >> 4) & 15) * 17; o[2] = (c & 15) * 17; o[3] = (c >> 12) * 17; }
+          }
+
+          static bool DecodeDXT(const uint8_t* src, size_t len, int w, int h, int type, uint8_t* out)
+          {
+              size_t block = type == 1 ? 8 : 16;
+              if(len < (size_t)((w + 3) / 4) * ((h + 3) / 4) * block) return false;
+              for(int by = 0; by < h; by += 4) for(int bx = 0; bx < w; bx += 4, src += block)
+              {
+                  const uint8_t* cb = type == 1 ? src : src + 8;
+                  uint16_t c0 = U16(cb), c1 = U16(cb + 2);
+                  uint8_t c[4][4];
+                  Color16(c0, 565, c[0]); Color16(c1, 565, c[1]);
+                  bool four = type != 1 || c0 > c1;
+                  for(int k = 0; k < 3; ++k)
+                  {
+                      c[2][k] = four ? (2 * c[0][k] + c[1][k]) / 3 : (c[0][k] + c[1][k]) / 2;
+                      c[3][k] = four ? (c[0][k] + 2 * c[1][k]) / 3 : 0;
+                  }
+                  c[2][3] = 255; c[3][3] = four ? 255 : 0;
+                  uint32_t bits = U32(cb + 4);
+                  uint64_t abits = 0; uint8_t a[8] = {0};
+                  if(type == 3) memcpy(&abits, src, 8);
+                  if(type == 5)
+                  {
+                      a[0] = src[0]; a[1] = src[1];
+                      if(a[0] > a[1]) for(int k = 1; k < 7; ++k) a[k + 1] = ((7 - k) * a[0] + k * a[1]) / 7;
+                      else { for(int k = 1; k < 5; ++k) a[k + 1] = ((5 - k) * a[0] + k * a[1]) / 5; a[6] = 0; a[7] = 255; }
+                      memcpy(&abits, src + 2, 6);
+                  }
+                  for(int i = 0; i < 16; ++i)
+                  {
+                      int x = bx + i % 4, y = by + i / 4;
+                      if(x >= w || y >= h) continue;
+                      uint8_t* o = out + (y * w + x) * 4;
+                      memcpy(o, c[(bits >> (2 * i)) & 3], 4);
+                      if(type == 3) o[3] = ((abits >> (4 * i)) & 15) * 17;
+                      if(type == 5) o[3] = a[(abits >> (3 * i)) & 7];
+                  }
+              }
+              return true;
+          }
+
+          // p = isi chunk Struct dari satu Texture Native
+          static bool DecodeNative(const uint8_t* p, size_t n, std::string& name, Tex& t)
+          {
+              if(n < 92) return false;
+              uint32_t plat = U32(p);
+              if(plat != 8 && plat != 9) return false;
+              name = Lower(std::string((const char*)p + 8, strnlen((const char*)p + 8, 32)));
+              uint32_t raster = U32(p + 72), d3d = U32(p + 76);
+              int w = U16(p + 80), h = U16(p + 82), depth = p[84], flags = p[87];
+              if(w <= 0 || h <= 0 || w > 4096 || h > 4096) return false;
+
+              int dxt = 0;
+              if(plat == 9) dxt = d3d == 0x31545844 ? 1 : d3d == 0x33545844 ? 3 : d3d == 0x35545844 ? 5 : 0;
+              else dxt = flags == 1 ? 1 : flags == 3 ? 3 : flags == 5 ? 5 : 0;
+
+              const uint8_t* q = p + 88; const uint8_t* end = p + n;
+              const uint8_t* pal = NULL;
+              if(raster & 0x2000) { if(end - q < 1024) return false; pal = q; q += 1024; }
+              else if(raster & 0x4000) return false; // palet 4-bit belum didukung
+              if(end - q < 4) return false;
+              size_t len = U32(q); q += 4;
+              if(len > (size_t)(end - q)) return false;
+
+              t.w = w; t.h = h; t.px.assign((size_t)w * h * 4, 255);
+              if(dxt) return DecodeDXT(q, len, w, h, dxt, t.px.data());
+
+              size_t bpp = pal ? 1 : depth / 8;
+              if((bpp != 1 && bpp != 2 && bpp != 4) || (bpp == 1 && !pal) || len < (size_t)w * h * bpp) return false;
+              uint32_t fmt = raster & 0x0F00;
+              for(size_t i = 0; i < (size_t)w * h; ++i)
+              {
+                  uint8_t* o = &t.px[i * 4];
+                  if(pal) { memcpy(o, pal + q[i] * 4, 4); if(fmt == 0x0600) o[3] = 255; }
+                  else if(bpp == 4) { const uint8_t* s = q + i * 4; o[0] = s[2]; o[1] = s[1]; o[2] = s[0]; o[3] = fmt == 0x0600 ? 255 : s[3]; }
+                  else Color16(U16(q + i * 2), fmt == 0x0200 ? 565 : fmt == 0x0300 ? 4444 : 1555, o);
+              }
+              return true;
+          }
+
+          static int LoadTXD(const std::string& path)
+          {
+              FILE* f = fopen(path.c_str(), "rb");
+              if(!f) return 0;
+              fseek(f, 0, SEEK_END); long size = ftell(f); fseek(f, 0, SEEK_SET);
+              if(size < 24 || size > 64 * 1024 * 1024) { fclose(f); return 0; }
+              std::vector<uint8_t> d(size);
+              bool ok = fread(d.data(), 1, size, f) == (size_t)size;
+              fclose(f);
+              if(!ok || U32(d.data()) != 0x16) return 0;
+              int count = 0;
+              size_t o = 12;
+              while(o + 24 <= d.size())
+              {
+                  uint32_t type = U32(&d[o]), len = U32(&d[o + 4]);
+                  if(len > d.size() - o - 12) break;
+                  if(type == 0x15 && len >= 12)
+                  {
+                      size_t slen = U32(&d[o + 16]);
+                      std::string name; Tex t;
+                      if(slen <= len - 12 && DecodeNative(&d[o + 24], slen, name, t)) { texs.emplace(name, std::move(t)); ++count; }
+                      else LOG("Tekstur tidak didukung (mungkin bukan TXD PC): %s", path.c_str());
+                  }
+                  o += 12 + len;
+              }
+              return count;
+          }
+
+          // Ukuran diubah ke kelipatan 2 (maks 1024) supaya aman di GPU HP
+          static void FitSize(Tex& t)
+          {
+              int w = 1, h = 1;
+              while(w < t.w && w < 1024) w *= 2;
+              while(h < t.h && h < 1024) h *= 2;
+              if(w == t.w && h == t.h) return;
+              std::vector<uint8_t> out((size_t)w * h * 4);
+              for(int y = 0; y < h; ++y) for(int x = 0; x < w; ++x)
+                  memcpy(&out[((size_t)y * w + x) * 4], &t.px[((size_t)(y * t.h / h) * t.w + x * t.w / w) * 4], 4);
+              t.px.swap(out); t.w = w; t.h = h;
+          }
+
+          static bool LoadPNG(const std::string& path, const std::string& file)
+          {
+              int w, h, comp;
+              uint8_t* img = stbi_load(path.c_str(), &w, &h, &comp, 4);
+              if(!img) return false;
+              Tex t; t.w = w; t.h = h; t.px.assign(img, img + (size_t)w * h * 4);
+              stbi_image_free(img);
+              texs[Lower(file.substr(0, file.size() - 4))] = std::move(t); // PNG menimpa TXD
+              return true;
+          }
+
+          // ===== Pasang tekstur ke game =====
+          static void* (*TextureRead)(const char*, const char*) = NULL;
+          static void* (*ImageCreate)(int, int, int);
+          static void* (*ImageAlloc)(void*);
+          static int   (*ImageDestroy)(void*);
+          static void* (*FindRasterFormat)(void*, int, int*, int*, int*, int*);
+          static void* (*RasterCreate)(int, int, int, int);
+          static void* (*RasterSetFromImage)(void*, void*);
+          static void* (*TextureCreate)(void*);
+
+          static void* MakeTexture(const std::string& name, Tex& t)
+          {
+              FitSize(t);
+              void* img = ImageCreate(t.w, t.h, 32);
+              if(!img) return NULL;
+              if(!ImageAlloc(img)) { ImageDestroy(img); return NULL; }
+              int stride = *(int*)((char*)img + 16);
+              uint8_t* dst = *(uint8_t**)((char*)img + 20);
+              for(int y = 0; y < t.h; ++y) memcpy(dst + (size_t)y * stride, &t.px[(size_t)y * t.w * 4], (size_t)t.w * 4);
+              int w, h, depth, flags;
+              void* tex = NULL;
+              if(FindRasterFormat(img, 4, &w, &h, &depth, &flags))
+              {
+                  void* raster = RasterCreate(w, h, depth, flags);
+                  if(raster && RasterSetFromImage(raster, img)) tex = TextureCreate(raster);
+              }
+              ImageDestroy(img);
+              if(!tex) return NULL;
+              strncpy((char*)tex + 0x10, name.c_str(), 31);
+              *(uint32_t*)((char*)tex + 0x50) = 0x1102; // linear, wrap
+              return tex;
+          }
+
+          static void* HookTextureRead(const char* name, const char* mask)
+          {
+              if(name)
+              {
+                  auto it = texs.find(Lower(name));
+                  if(it != texs.end())
+                  {
+                      Tex& t = it->second;
+                      if(!t.rw && !t.px.empty())
+                      {
+                          t.rw = MakeTexture(it->first, t);
+                          LOG(t.rw ? "Tekstur dipasang: %s" : "Gagal membuat tekstur: %s", it->first.c_str());
+                          std::vector<uint8_t>().swap(t.px);
+                      }
+                      if(t.rw) { ++*(int*)((char*)t.rw + 0x54); return t.rw; }
+                  }
+              }
+              return TextureRead(name, mask);
+          }
+
+          static void InstallTextureHook(void* game)
+          {
+              #define GET(var, sym) *(void**)&var = (void*)aml->GetSym(game, sym); if(!var) { LOG("Tidak ketemu: %s", sym); return; }
+              GET(ImageCreate, "_Z13RwImageCreateiii")
+              GET(ImageAlloc, "_Z21RwImageAllocatePixelsP7RwImage")
+              GET(ImageDestroy, "_Z14RwImageDestroyP7RwImage")
+              GET(FindRasterFormat, "_Z23RwImageFindRasterFormatP7RwImageiPiS1_S1_S1_")
+              GET(RasterCreate, "_Z14RwRasterCreateiiii")
+              GET(RasterSetFromImage, "_Z20RwRasterSetFromImageP8RwRasterP7RwImage")
+              GET(TextureCreate, "_Z15RwTextureCreateP8RwRaster")
+              #undef GET
+              uintptr_t read = aml->GetSym(game, "_Z13RwTextureReadPKcS0_");
+              if(!read) { LOG("RwTextureRead tidak ketemu"); return; }
+              aml->Hook((void*)read, (void*)HookTextureRead, (void**)&TextureRead);
+              LOG("Hook tekstur terpasang");
+          }
+
+          static std::vector<std::string> txdFiles, pngFiles;
 
           static void Scan(const std::string& dir, std::vector<Item>& items, int depth)
           {
@@ -47,7 +275,9 @@ jobs:
                   if(stat(path.c_str(), &st) != 0) continue;
                   if(S_ISDIR(st.st_mode)) { if(depth < 8) Scan(path, items, depth + 1); continue; }
                   const char* ext = strrchr(e->d_name, '.');
-                  if(!ext || (strcasecmp(ext, ".dff") && strcasecmp(ext, ".txd") &&
+                  if(ext && !strcasecmp(ext, ".txd")) { txdFiles.push_back(path); continue; }
+                  if(ext && !strcasecmp(ext, ".png")) { pngFiles.push_back(path); continue; }
+                  if(!ext || (strcasecmp(ext, ".dff") &&
                               strcasecmp(ext, ".col") && strcasecmp(ext, ".ifp"))) continue;
                   uint32_t sectors = (uint32_t)((st.st_size + 2047) / 2048);
                   if(strlen(e->d_name) > 23 || sectors == 0 || sectors > 65535)
@@ -159,13 +389,23 @@ jobs:
               std::string files = aml->GetAndroidDataPath();
               std::string root = files + "/modloader";
               mkdir(root.c_str(), 0777);
+              for(const char* folder : {"anim", "skin", "weapon", "vegetation", "road", "toys", "vehicle", "environment"})
+                  mkdir((root + "/" + folder).c_str(), 0777);
               logFile = fopen((root + "/modloader.log").c_str(), "w");
-              LOG("SGS ModLoader 0.6");
+              LOG("SGS ModLoader 0.8");
 
               std::vector<Item> items;
               Scan(root, items, 0);
               LOG("Jumlah file mod: %d", (int)items.size());
               for(const Item& i : items) LOG("Mod: %s", i.path.c_str());
+              for(const std::string& p : txdFiles) LOG("TXD: %s (%d tekstur)", p.c_str(), LoadTXD(p));
+              for(const std::string& p : pngFiles)
+                  LOG(LoadPNG(p, p.substr(p.rfind('/') + 1)) ? "PNG: %s" : "PNG rusak: %s", p.c_str());
+              if(!texs.empty())
+              {
+                  void* g = aml->GetLibHandle("libGTASA.so");
+                  if(g) InstallTextureHook(g);
+              }
               if(items.empty()) return;
               if(!BuildImg(files + "/" + DISK, items)) { LOG("Gagal membuat gta3.img"); return; }
 
