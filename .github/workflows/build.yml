@@ -22,7 +22,7 @@ jobs:
           #include <string>
           #include <vector>
 
-          MYMOD(net.sgs.modloader, SGS ModLoader, 0.5, SGS)
+          MYMOD(net.sgs.modloader, SGS ModLoader, 0.6, SGS)
 
           struct Item { std::string path, name; uint32_t size; };
           #pragma pack(push, 1)
@@ -31,7 +31,9 @@ jobs:
 
           static FILE* logFile = NULL;
           #define LOG(...) do { if(logFile) { fprintf(logFile, __VA_ARGS__); fputc('\n', logFile); fflush(logFile); } } while(0)
-          static const char* IMG = "modloader/sgs.img"; // relatif ke folder files game
+          // Game mengambil nama database tekstur dari teks setelah '\\' (di sini: gta3)
+          static const char* IMG  = "modloader\\gta3.img"; // nama untuk game
+          static const char* DISK = "modloader/gta3.img";  // nama file asli
 
           static void Scan(const std::string& dir, std::vector<Item>& items, int depth)
           {
@@ -130,11 +132,11 @@ jobs:
                       std::string root = gameRoot;
                       if(!root.empty() && root.back() != '/') root += '/';
                       mkdir((root + "modloader").c_str(), 0777);
-                      bisa = BuildImg(root + IMG, mods) && GameCanOpen();
+                      bisa = BuildImg(root + DISK, mods) && GameCanOpen();
                   }
                   int used = 0;
                   while(used < 8 && msFiles[used * 0x30]) ++used;
-                  if(!bisa) LOG("Gagal: game tidak bisa membuka sgs.img, mod dilewati");
+                  if(!bisa) LOG("Gagal: game tidak bisa membuka gta3.img, mod dilewati");
                   else if(used >= 8) LOG("Gagal: slot IMG penuh");
                   else
                   {
@@ -158,14 +160,14 @@ jobs:
               std::string root = files + "/modloader";
               mkdir(root.c_str(), 0777);
               logFile = fopen((root + "/modloader.log").c_str(), "w");
-              LOG("SGS ModLoader 0.5");
+              LOG("SGS ModLoader 0.6");
 
               std::vector<Item> items;
               Scan(root, items, 0);
               LOG("Jumlah file mod: %d", (int)items.size());
               for(const Item& i : items) LOG("Mod: %s", i.path.c_str());
               if(items.empty()) return;
-              if(!BuildImg(files + "/" + IMG, items)) { LOG("Gagal membuat sgs.img"); return; }
+              if(!BuildImg(files + "/" + DISK, items)) { LOG("Gagal membuat gta3.img"); return; }
 
               void* game = aml->GetLibHandle("libGTASA.so");
               if(!game) { LOG("libGTASA tidak ketemu"); return; }
