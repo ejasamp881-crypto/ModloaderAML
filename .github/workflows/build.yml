@@ -17,11 +17,23 @@ jobs:
           #include <mod/logger.h>
           #include <dirent.h>
           #include <sys/stat.h>
+          #include <strings.h>
+          #include <stdint.h>
           #include <string>
+          #include <vector>
 
-          MYMOD(net.sgs.modloader, SGS ModLoader, 0.1, SGS)
+          MYMOD(net.sgs.modloader, SGS ModLoader, 0.2, SGS)
 
-          static void Scan(const std::string& dir, FILE* log, int depth)
+          struct Item { std::string path, name; uint32_t size; };
+          #pragma pack(push, 1)
+          struct Entry { uint32_t offset; uint16_t size, zero; char name[24]; };
+          #pragma pack(pop)
+
+          static FILE* logFile = NULL;
+          #define LOG(...) do { if(logFile) { fprintf(logFile, __VA_ARGS__); fputc('\n', logFile); fflush(logFile); } } while(0)
+          static const char* IMG = "modloader/sgs.img"; // relatif ke folder files game
+
+          static void Scan(const std::string& dir, std::vector<Item>& items, int depth)
           {
               DIR* d = opendir(dir.c_str());
               if(!d) return;
@@ -31,23 +43,112 @@ jobs:
                   std::string path = dir + "/" + e->d_name;
                   struct stat st;
                   if(stat(path.c_str(), &st) != 0) continue;
-                  if(S_ISDIR(st.st_mode)) { if(depth < 8) Scan(path, log, depth + 1); }
-                  else fprintf(log, "File: %s\n", path.c_str());
+                  if(S_ISDIR(st.st_mode)) { if(depth < 8) Scan(path, items, depth + 1); continue; }
+                  const char* ext = strrchr(e->d_name, '.');
+                  if(!ext || (strcasecmp(ext, ".dff") && strcasecmp(ext, ".txd") &&
+                              strcasecmp(ext, ".col") && strcasecmp(ext, ".ifp"))) continue;
+                  uint32_t sectors = (uint32_t)((st.st_size + 2047) / 2048);
+                  if(strlen(e->d_name) > 23 || sectors == 0 || sectors > 65535)
+                  {
+                      LOG("Dilewati (nama > 23 huruf atau ukuran tidak valid): %s", path.c_str());
+                      continue;
+                  }
+                  bool dobel = false;
+                  for(const Item& i : items) if(!strcasecmp(i.name.c_str(), e->d_name)) dobel = true;
+                  if(dobel) { LOG("Dilewati (nama dobel): %s", path.c_str()); continue; }
+                  items.push_back({path, e->d_name, (uint32_t)st.st_size});
               }
               closedir(d);
+          }
+
+          static bool BuildImg(const std::string& out, const std::vector<Item>& items)
+          {
+              FILE* f = fopen(out.c_str(), "wb");
+              if(!f) return false;
+              uint32_t count = items.size();
+              uint32_t pos = (8 + count * sizeof(Entry) + 2047) / 2048;
+              fwrite("VER2", 1, 4, f);
+              fwrite(&count, 4, 1, f);
+              std::vector<uint32_t> start;
+              for(const Item& i : items)
+              {
+                  Entry en = {};
+                  en.offset = pos;
+                  en.size = (uint16_t)((i.size + 2047) / 2048);
+                  strncpy(en.name, i.name.c_str(), 23);
+                  fwrite(&en, sizeof(en), 1, f);
+                  start.push_back(pos);
+                  pos += en.size;
+              }
+              bool ok = true;
+              char buf[2048];
+              for(size_t n = 0; n < items.size(); ++n)
+              {
+                  FILE* in = fopen(items[n].path.c_str(), "rb");
+                  if(!in) { ok = false; break; }
+                  fseek(f, (long)start[n] * 2048, SEEK_SET);
+                  for(uint32_t s = 0; s < (items[n].size + 2047) / 2048; ++s)
+                  {
+                      memset(buf, 0, sizeof(buf));
+                      fread(buf, 1, sizeof(buf), in);
+                      if(fwrite(buf, 1, sizeof(buf), f) != sizeof(buf)) ok = false;
+                  }
+                  fclose(in);
+              }
+              if(fclose(f) != 0) ok = false;
+              return ok;
+          }
+
+          static int (*AddImageToList)(const char*, bool) = NULL;
+          static char* msFiles = NULL; // 8 slot, tiap slot 0x30 byte
+          static void (*LoadCdDirectory)(const char*, int) = NULL;
+          static bool added = false;
+
+          static void HookLoadCdDirectory(const char* img, int id)
+          {
+              if(!added)
+              {
+                  added = true;
+                  int used = 0;
+                  while(used < 8 && msFiles[used * 0x30]) ++used;
+                  if(used >= 8) LOG("Gagal: slot IMG penuh");
+                  else
+                  {
+                      int ours = AddImageToList(IMG, true);
+                      int handle = *(int*)(msFiles + ours * 0x30 + 0x2C);
+                      LOG("IMG mod di slot %d, handle %d", ours, handle);
+                      LoadCdDirectory(IMG, ours);
+                      LOG("Daftar IMG mod sudah dibaca");
+                  }
+              }
+              LoadCdDirectory(img, id);
           }
 
           ON_MOD_LOAD()
           {
               logger->SetTag("SGSModLoader");
-              std::string root = std::string(aml->GetAndroidDataPath()) + "/modloader";
+              std::string files = aml->GetAndroidDataPath();
+              std::string root = files + "/modloader";
               mkdir(root.c_str(), 0777);
-              FILE* log = fopen((root + "/modloader.log").c_str(), "w");
-              if(!log) { logger->Error("Gagal membuat log"); return; }
-              fprintf(log, "Plugin berhasil dimuat\n");
-              fprintf(log, "libGTASA: %s\n", aml->GetLib("libGTASA.so") ? "ketemu" : "tidak ketemu");
-              Scan(root, log, 0);
-              fclose(log);
+              logFile = fopen((root + "/modloader.log").c_str(), "w");
+              LOG("SGS ModLoader 0.2");
+
+              std::vector<Item> items;
+              Scan(root, items, 0);
+              LOG("Jumlah file mod: %d", (int)items.size());
+              for(const Item& i : items) LOG("Mod: %s", i.path.c_str());
+              if(items.empty()) return;
+              if(!BuildImg(files + "/" + IMG, items)) { LOG("Gagal membuat sgs.img"); return; }
+
+              void* game = aml->GetLibHandle("libGTASA.so");
+              if(!game) { LOG("libGTASA tidak ketemu"); return; }
+              uintptr_t add  = aml->GetSym(game, "_ZN10CStreaming14AddImageToListEPKcb");
+              uintptr_t load = aml->GetSym(game, "_ZN10CStreaming15LoadCdDirectoryEPKci");
+              msFiles = (char*)aml->GetSym(game, "_ZN10CStreaming8ms_filesE");
+              if(!add || !load || !msFiles) { LOG("Fungsi game tidak ketemu"); return; }
+              AddImageToList = (int (*)(const char*, bool))add;
+              aml->Hook((void*)load, (void*)HookLoadCdDirectory, (void**)&LoadCdDirectory);
+              LOG("Hook terpasang");
           }
           CPP
 
