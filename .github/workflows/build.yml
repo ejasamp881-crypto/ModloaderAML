@@ -22,7 +22,7 @@ jobs:
           #include <string>
           #include <vector>
 
-          MYMOD(net.sgs.modloader, SGS ModLoader, 0.4, SGS)
+          MYMOD(net.sgs.modloader, SGS ModLoader, 0.5, SGS)
 
           struct Item { std::string path, name; uint32_t size; };
           #pragma pack(push, 1)
@@ -121,6 +121,8 @@ jobs:
               if(!added)
               {
                   added = true;
+                  // alamat tabel yang benar-benar dipakai game (bisa dipindah mod lain)
+                  msFiles = *(char**)(aml->GetLib("libGTASA.so") + 0x676AC4);
                   bool bisa = GameCanOpen();
                   LOG("Folder game: %s", gameRoot);
                   if(!bisa)
@@ -156,7 +158,7 @@ jobs:
               std::string root = files + "/modloader";
               mkdir(root.c_str(), 0777);
               logFile = fopen((root + "/modloader.log").c_str(), "w");
-              LOG("SGS ModLoader 0.4");
+              LOG("SGS ModLoader 0.5");
 
               std::vector<Item> items;
               Scan(root, items, 0);
@@ -179,6 +181,15 @@ jobs:
               AddImageToList = (int (*)(const char*, bool))add;
               aml->Hook((void*)load, (void*)HookLoadCdDirectory, (void**)&LoadCdDirectory);
               LOG("Hook terpasang");
+          }
+
+          ON_GAME_CRASH()
+          {
+              unsigned pc = mcontext->arm_pc, lr = mcontext->arm_lr;
+              uintptr_t game = aml->GetLib("libGTASA.so");
+              LOG("CRASH sinyal %d di %s +0x%X", sig, library, (unsigned)(pc - libaddr));
+              LOG("pc=0x%08X lr=0x%08X libGTASA=0x%08X", pc, lr, (unsigned)game);
+              LOG("r0=0x%08X r1=0x%08X r2=0x%08X", (unsigned)mcontext->arm_r0, (unsigned)mcontext->arm_r1, (unsigned)mcontext->arm_r2);
           }
           CPP
 
