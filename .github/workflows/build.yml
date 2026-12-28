@@ -22,7 +22,7 @@ jobs:
           #include <string>
           #include <vector>
 
-          MYMOD(net.sgs.modloader, SGS ModLoader, 0.3, SGS)
+          MYMOD(net.sgs.modloader, SGS ModLoader, 0.4, SGS)
 
           struct Item { std::string path, name; uint32_t size; };
           #pragma pack(push, 1)
@@ -139,6 +139,9 @@ jobs:
                       int ours = AddImageToList(IMG, true);
                       int handle = *(int*)(msFiles + ours * 0x30 + 0x2C);
                       LOG("IMG mod di slot %d, handle %d", ours, handle);
+                      for(int k = 0; k < 8; ++k)
+                          if(msFiles[k * 0x30])
+                              LOG("Slot %d: %.40s handle 0x%08X", k, msFiles + k * 0x30, *(unsigned*)(msFiles + k * 0x30 + 0x2C));
                       LoadCdDirectory(IMG, ours);
                       LOG("Daftar IMG mod sudah dibaca");
                   }
@@ -153,7 +156,7 @@ jobs:
               std::string root = files + "/modloader";
               mkdir(root.c_str(), 0777);
               logFile = fopen((root + "/modloader.log").c_str(), "w");
-              LOG("SGS ModLoader 0.3");
+              LOG("SGS ModLoader 0.4");
 
               std::vector<Item> items;
               Scan(root, items, 0);
