@@ -1,0 +1,64 @@
+name: Build ModLoader
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ambil SDK AML
+        run: |
+          git clone https://github.com/RusJJ/AndroidModLoader aml
+          git -C aml checkout 69451dcf99c00b25a666e40cebf990551bb6d145
+
+      - name: Tulis kode plugin
+        run: |
+          cat > aml/plugin.cpp <<'CPP'
+          #include <mod/amlmod.h>
+          #include <mod/logger.h>
+          #include <dirent.h>
+          #include <sys/stat.h>
+          #include <string>
+
+          MYMOD(net.sgs.modloader, SGS ModLoader, 0.1, SGS)
+
+          static void Scan(const std::string& dir, FILE* log, int depth)
+          {
+              DIR* d = opendir(dir.c_str());
+              if(!d) return;
+              while(dirent* e = readdir(d))
+              {
+                  if(e->d_name[0] == '.') continue;
+                  std::string path = dir + "/" + e->d_name;
+                  struct stat st;
+                  if(stat(path.c_str(), &st) != 0) continue;
+                  if(S_ISDIR(st.st_mode)) { if(depth < 8) Scan(path, log, depth + 1); }
+                  else fprintf(log, "File: %s\n", path.c_str());
+              }
+              closedir(d);
+          }
+
+          ON_MOD_LOAD()
+          {
+              logger->SetTag("SGSModLoader");
+              std::string root = std::string(aml->GetAndroidDataPath()) + "/modloader";
+              mkdir(root.c_str(), 0777);
+              FILE* log = fopen((root + "/modloader.log").c_str(), "w");
+              if(!log) { logger->Error("Gagal membuat log"); return; }
+              fprintf(log, "Plugin berhasil dimuat\n");
+              fprintf(log, "libGTASA: %s\n", aml->GetLib("libGTASA.so") ? "ketemu" : "tidak ketemu");
+              Scan(root, log, 0);
+              fclose(log);
+          }
+          CPP
+
+      - name: Compile 32-bit
+        run: |
+          cd aml
+          CXX=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi21-clang++
+          $CXX -shared -fPIC -O2 -std=c++17 -mfloat-abi=softfp -static-libstdc++ -I. \
+            plugin.cpp mod/logger.cpp -llog -ldl -o libSGSModLoader.so
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SGSModLoader
+          path: aml/libSGSModLoader.so
