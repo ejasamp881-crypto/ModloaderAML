@@ -22,7 +22,7 @@ jobs:
           #include <string>
           #include <vector>
 
-          MYMOD(net.sgs.modloader, SGS ModLoader, 0.2, SGS)
+          MYMOD(net.sgs.modloader, SGS ModLoader, 0.3, SGS)
 
           struct Item { std::string path, name; uint32_t size; };
           #pragma pack(push, 1)
@@ -103,15 +103,37 @@ jobs:
           static char* msFiles = NULL; // 8 slot, tiap slot 0x30 byte
           static void (*LoadCdDirectory)(const char*, int) = NULL;
           static bool added = false;
+          static int  (*FileOpen)(int, void**, const char*, int) = NULL;
+          static int  (*FileClose)(void*) = NULL;
+          static const char* gameRoot = NULL;
+          static std::vector<Item> mods;
+
+          static bool GameCanOpen()
+          {
+              void* h = NULL;
+              if(FileOpen(0, &h, IMG, 0) != 0 || !h) return false;
+              FileClose(h);
+              return true;
+          }
 
           static void HookLoadCdDirectory(const char* img, int id)
           {
               if(!added)
               {
                   added = true;
+                  bool bisa = GameCanOpen();
+                  LOG("Folder game: %s", gameRoot);
+                  if(!bisa)
+                  {
+                      std::string root = gameRoot;
+                      if(!root.empty() && root.back() != '/') root += '/';
+                      mkdir((root + "modloader").c_str(), 0777);
+                      bisa = BuildImg(root + IMG, mods) && GameCanOpen();
+                  }
                   int used = 0;
                   while(used < 8 && msFiles[used * 0x30]) ++used;
-                  if(used >= 8) LOG("Gagal: slot IMG penuh");
+                  if(!bisa) LOG("Gagal: game tidak bisa membuka sgs.img, mod dilewati");
+                  else if(used >= 8) LOG("Gagal: slot IMG penuh");
                   else
                   {
                       int ours = AddImageToList(IMG, true);
@@ -131,7 +153,7 @@ jobs:
               std::string root = files + "/modloader";
               mkdir(root.c_str(), 0777);
               logFile = fopen((root + "/modloader.log").c_str(), "w");
-              LOG("SGS ModLoader 0.2");
+              LOG("SGS ModLoader 0.3");
 
               std::vector<Item> items;
               Scan(root, items, 0);
@@ -146,6 +168,11 @@ jobs:
               uintptr_t load = aml->GetSym(game, "_ZN10CStreaming15LoadCdDirectoryEPKci");
               msFiles = (char*)aml->GetSym(game, "_ZN10CStreaming8ms_filesE");
               if(!add || !load || !msFiles) { LOG("Fungsi game tidak ketemu"); return; }
+              FileOpen  = (int (*)(int, void**, const char*, int))aml->GetSym(game, "_Z11OS_FileOpen14OSFileDataAreaPPvPKc16OSFileAccessType");
+              FileClose = (int (*)(void*))aml->GetSym(game, "_Z12OS_FileClosePv");
+              gameRoot  = (const char*)aml->GetSym(game, "StorageRootBuffer");
+              if(!FileOpen || !FileClose || !gameRoot) { LOG("Fungsi file game tidak ketemu"); return; }
+              mods = items;
               AddImageToList = (int (*)(const char*, bool))add;
               aml->Hook((void*)load, (void*)HookLoadCdDirectory, (void**)&LoadCdDirectory);
               LOG("Hook terpasang");
