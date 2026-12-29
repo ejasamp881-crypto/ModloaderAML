@@ -32,7 +32,7 @@ jobs:
           #define STBI_ONLY_PNG
           #include "stb_image.h"
 
-          MYMOD(net.sgs.modloader, SGS ModLoader, 1.2, SGS)
+          MYMOD(net.sgs.modloader, SGS ModLoader, 1.3, SGS)
 
           struct Item { std::string path, name; uint32_t size; };
           #pragma pack(push, 1)
@@ -331,21 +331,24 @@ jobs:
 
           // File data (timecyc.dat, colorcyc.dat, handling.cfg, effects.fxp, dll) dialihkan saat game membukanya
           static std::map<std::string, std::string> dataFiles; // nama file -> path relatif folder game
-          static int (*OpenOrig)(int, void**, const char*, int) = NULL;
-          static int HookFileOpen(int area, void** handle, const char* path, int access)
+          // Sengaja TIDAK mencegat OS_FileOpen karena sudah dicegat CLEO (bentrok = FC)
+          static void* (*MgrOpenOrig)(const char*, const char*) = NULL;
+          static int (*DirectOpen)(int, void**, const char*, int) = NULL;
+          static void* HookMgrOpen(const char* path, const char* mode)
           {
-              if(path && access == 0)
+              if(path && mode && mode[0] == 'r')
               {
                   const char* name = path;
                   for(const char* c = path; *c; ++c) if(*c == '/' || *c == '\\') name = c + 1;
                   auto it = dataFiles.find(Lower(name));
-                  if(it != dataFiles.end() && OpenOrig(area, handle, it->second.c_str(), access) == 0)
+                  void* h = NULL;
+                  if(it != dataFiles.end() && DirectOpen(0, &h, it->second.c_str(), 0) == 0 && h)
                   {
                       LOG("Data dipakai: %s", it->second.c_str());
-                      return 0;
+                      return h;
                   }
               }
-              return OpenOrig(area, handle, path, access);
+              return MgrOpenOrig(path, mode);
           }
 
           // ped.ifp dibaca game dari anim/ped.ifp (bukan dari IMG), lewat RwStreamOpen
@@ -507,7 +510,7 @@ jobs:
               for(const char* folder : {"anim", "skin", "weapon", "vegetation", "road", "toys", "vehicle", "environment", "hud", "font", "radar", "map", "effect", "data", "sound", "sound/GENRL"})
                   mkdir((root + "/" + folder).c_str(), 0777);
               logFile = fopen((root + "/modloader.log").c_str(), "w");
-              LOG("SGS ModLoader 1.2");
+              LOG("SGS ModLoader 1.3");
 
               std::vector<Item> items;
               Scan(root, items, 0);
@@ -524,8 +527,9 @@ jobs:
               if(!dataFiles.empty())
               {
                   void* g = aml->GetLibHandle("libGTASA.so");
-                  uintptr_t open = g ? aml->GetSym(g, "_Z11OS_FileOpen14OSFileDataAreaPPvPKc16OSFileAccessType") : 0;
-                  if(open) { aml->Hook((void*)open, (void*)HookFileOpen, (void**)&OpenOrig); LOG("Hook data terpasang (%d file)", (int)dataFiles.size()); }
+                  uintptr_t open = g ? aml->GetSym(g, "_ZN8CFileMgr8OpenFileEPKcS1_") : 0;
+                  DirectOpen = g ? (int (*)(int, void**, const char*, int))aml->GetSym(g, "_Z11OS_FileOpen14OSFileDataAreaPPvPKc16OSFileAccessType") : NULL;
+                  if(open && DirectOpen) { aml->Hook((void*)open, (void*)HookMgrOpen, (void**)&MgrOpenOrig); LOG("Hook data terpasang (%d file)", (int)dataFiles.size()); }
               }
               if(dataFiles.count("ped.ifp"))
               {
