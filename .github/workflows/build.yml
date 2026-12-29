@@ -16,12 +16,6 @@ jobs:
           git -C stb checkout 21866938dc8288aec83f31bb02e655a0d3847cd7
           cp stb/stb_image.h aml/
 
-      - name: Ambil pembaca MP3
-        run: |
-          git clone https://github.com/lieff/minimp3 minimp3
-          git -C minimp3 checkout 928adbca79502dbeb4cd6dc8194c31c36228e221
-          cp minimp3/minimp3.h aml/
-
       - name: Tulis kode plugin
         run: |
           cat > aml/plugin.cpp <<'CPP'
@@ -37,10 +31,8 @@ jobs:
           #define STB_IMAGE_IMPLEMENTATION
           #define STBI_ONLY_PNG
           #include "stb_image.h"
-          #define MINIMP3_IMPLEMENTATION
-          #include "minimp3.h"
 
-          MYMOD(net.sgs.modloader, SGS ModLoader, 1.6, SGS)
+          MYMOD(net.sgs.modloader, SGS ModLoader, 1.7, SGS)
 
           struct Item { std::string path, name; uint32_t size; };
           #pragma pack(push, 1)
@@ -316,6 +308,42 @@ jobs:
               return DbGetTexture(name);
           }
 
+          // Pasang tekstur radar mod tepat sebelum petaknya digambar
+          static void (*DrawSectionOrig)(int, int, int) = NULL;
+          static int (*TextureDestroy)(void*) = NULL;
+          static uintptr_t radarGot = 0; // penunjuk ke tabel radar yang dipakai game
+          static void HookDrawSection(int x, int y, int z)
+          {
+              static bool dicatat = false;
+              if(!dicatat) { dicatat = true; LOG("Radar digambar oleh game"); }
+              if(x >= 0 && x < 12 && y >= 0 && y < 12)
+              {
+                  char name[16];
+                  snprintf(name, sizeof(name), "radar%02d", y * 12 + x);
+                  auto it = texs.find(name);
+                  if(it != texs.end())
+                  {
+                      Tex& t = it->second;
+                      if(!t.rw && !t.gagal)
+                      {
+                          if(Decode(t)) t.rw = MakeTexture(it->first, t);
+                          t.gagal = !t.rw;
+                          LOG(t.rw ? "Tekstur dipasang: %s" : "Gagal membuat tekstur: %s", name);
+                          std::vector<uint8_t>().swap(t.px);
+                      }
+                      void** table = *(void***)radarGot;
+                      void*& slot = table[y * 12 + x];
+                      if(t.rw && slot != t.rw)
+                      {
+                          if(slot) TextureDestroy(slot);
+                          ++*(int*)((char*)t.rw + 0x54);
+                          slot = t.rw;
+                      }
+                  }
+              }
+              DrawSectionOrig(x, y, z);
+          }
+
           static void InstallTextureHook(void* game)
           {
               #define GET(var, sym) *(void**)&var = (void*)aml->GetSym(game, sym); if(!var) { LOG("Tidak ketemu: %s", sym); return; }
@@ -332,6 +360,10 @@ jobs:
               aml->Hook((void*)read, (void*)HookTextureRead, (void**)&TextureRead);
               uintptr_t db = aml->GetSym(game, "_ZN22TextureDatabaseRuntime10GetTextureEPKc");
               if(db) aml->Hook((void*)db, (void*)HookDbGetTexture, (void**)&DbGetTexture);
+              TextureDestroy = (int (*)(void*))aml->GetSym(game, "_Z16RwTextureDestroyP9RwTexture");
+              uintptr_t draw = aml->GetSym(game, "_ZN6CRadar16DrawRadarSectionEiii");
+              radarGot = aml->GetLib("libGTASA.so") + 0x676E54;
+              if(draw && TextureDestroy && texs.count("radar00")) { aml->Hook((void*)draw, (void*)HookDrawSection, (void**)&DrawSectionOrig); LOG("Hook radar terpasang"); }
               LOG("Hook tekstur terpasang");
           }
 
@@ -382,127 +414,6 @@ jobs:
               return StreamOpenOrig(type, access, data);
           }
 
-          // ===== Suara: game memuat "Bank_%03d/sound_%03d.mp3" dari arsip zip (.osw) =====
-          static std::map<std::pair<int,int>, std::string> sounds; // (bank GENRL, nomor suara) -> file
-          static const char* SNDZIP = "modloader/sound_genrl.osw";
-
-          static void AddSound(const std::string& path, const char* file)
-          {
-              int sound = 0, bank = 137; // 137 = bank suara senjata
-              const char* s = strcasestr(file, "sound_");
-              if(!s || sscanf(s + 6, "%d", &sound) != 1) return;
-              size_t a = path.rfind('/'), b = path.rfind('/', a - 1);
-              std::string folder = Lower(path.substr(b + 1, a - b - 1));
-              size_t d = folder.find_first_of("0123456789");
-              if(d != std::string::npos) bank = atoi(folder.c_str() + d);
-              sounds[{bank, sound}] = path;
-          }
-
-          static void Put(std::vector<uint8_t>& o, uint32_t v, int n) { for(int i = 0; i < n; ++i) o.push_back(v >> (8 * i)); }
-
-          // MP3 -> WAV mono 16-bit. Hasil kosong = file dilewati, game pakai suara asli
-          static std::vector<uint8_t> Mp3ToWav(const std::vector<uint8_t>& mp3)
-          {
-              mp3dec_t dec; mp3dec_init(&dec);
-              mp3dec_frame_info_t info;
-              static short frame[MINIMP3_MAX_SAMPLES_PER_FRAME];
-              std::vector<short> pcm;
-              size_t o = 0; int rate = 0;
-              while(o < mp3.size() && pcm.size() < 2000000)
-              {
-                  int n = mp3dec_decode_frame(&dec, mp3.data() + o, (int)(mp3.size() - o), frame, &info);
-                  if(info.frame_bytes <= 0) break;
-                  o += info.frame_bytes;
-                  if(n <= 0) continue;
-                  rate = info.hz;
-                  for(int i = 0; i < n; ++i)
-                      pcm.push_back(info.channels == 2 ? (frame[i * 2] + frame[i * 2 + 1]) / 2 : frame[i]);
-              }
-              std::vector<uint8_t> w;
-              if(pcm.size() < 64 || rate <= 0) return w;
-              uint32_t bytes = pcm.size() * 2;
-              auto tag = [&](const char* t) { w.insert(w.end(), t, t + 4); };
-              tag("RIFF"); Put(w, 36 + bytes, 4); tag("WAVE"); tag("fmt "); Put(w, 16, 4);
-              Put(w, 1, 2); Put(w, 1, 2); Put(w, rate, 4); Put(w, rate * 2, 4); Put(w, 2, 2); Put(w, 16, 2);
-              tag("data"); Put(w, bytes, 4);
-              const uint8_t* p = (const uint8_t*)pcm.data();
-              w.insert(w.end(), p, p + bytes);
-              return w;
-          }
-
-          static uint32_t Crc32(const std::vector<uint8_t>& d)
-          {
-              uint32_t c = 0xFFFFFFFFu;
-              for(uint8_t x : d) { c ^= x; for(int k = 0; k < 8; ++k) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1))); }
-              return ~c;
-          }
-
-
-          static bool BuildSoundZip(const std::string& out)
-          {
-              std::vector<uint8_t> zip, dir;
-              int count = 0;
-              for(auto& it : sounds)
-              {
-                  FILE* f = fopen(it.second.c_str(), "rb");
-                  if(!f) continue;
-                  fseek(f, 0, SEEK_END); long size = ftell(f); fseek(f, 0, SEEK_SET);
-                  if(size <= 0 || size > 4 * 1024 * 1024) { fclose(f); continue; }
-                  std::vector<uint8_t> d(size);
-                  bool ok = fread(d.data(), 1, size, f) == (size_t)size;
-                  fclose(f);
-                  if(!ok) continue;
-                  d = Mp3ToWav(d);
-                  if(d.empty()) { LOG("MP3 tidak bisa dibaca, dilewati: %s", it.second.c_str()); continue; }
-                  size = (long)d.size();
-                  char name[64];
-                  snprintf(name, sizeof(name), "Bank_%03d/sound_%03d.wav", it.first.first, it.first.second);
-                  uint32_t len = strlen(name), crc = Crc32(d), pos = zip.size();
-                  Put(zip, 0x04034b50, 4); Put(zip, 10, 2); Put(zip, 0, 4); Put(zip, 0, 4);
-                  Put(zip, crc, 4); Put(zip, size, 4); Put(zip, size, 4); Put(zip, len, 2); Put(zip, 0, 2);
-                  zip.insert(zip.end(), name, name + len);
-                  zip.insert(zip.end(), d.begin(), d.end());
-                  Put(dir, 0x02014b50, 4); Put(dir, 20, 2); Put(dir, 10, 2); Put(dir, 0, 4); Put(dir, 0, 4);
-                  Put(dir, crc, 4); Put(dir, size, 4); Put(dir, size, 4); Put(dir, len, 2);
-                  Put(dir, 0, 4); Put(dir, 0, 4); Put(dir, 0, 4); Put(dir, pos, 4);
-                  dir.insert(dir.end(), name, name + len);
-                  ++count;
-              }
-              uint32_t start = zip.size();
-              zip.insert(zip.end(), dir.begin(), dir.end());
-              Put(zip, 0x06054b50, 4); Put(zip, 0, 4); Put(zip, count, 2); Put(zip, count, 2);
-              Put(zip, dir.size(), 4); Put(zip, start, 4); Put(zip, 0, 2);
-              remove((out + ".idx").c_str());
-              FILE* f = fopen(out.c_str(), "wb");
-              if(!f) return false;
-              bool ok = fwrite(zip.data(), 1, zip.size(), f) == zip.size();
-              return fclose(f) == 0 && ok && count > 0;
-          }
-
-          static void* (*ZipCreate)(const char*) = NULL;
-          static int (*TryLoadOrig)(void*, int, void*) = NULL;
-          static int HookTryLoadSound(void* task, int index, void* data)
-          {
-              void** zip = (void**)((char*)task + 0x0C);
-              int id = *(int*)((char*)task + 0x10); // nomor bank global; GENRL = 7..143
-              if(*zip && id >= 7 && id <= 143 && sounds.count({id - 6, index + 1}))
-              {
-                  static void* ours = NULL;
-                  static bool tried = false;
-                  if(!tried) { tried = true; ours = ZipCreate(SNDZIP); LOG(ours ? "Arsip suara dibuka" : "Arsip suara gagal dibuka"); }
-                  if(ours)
-                  {
-                      void* old = *zip;
-                      *zip = ours;
-                      int r = TryLoadOrig(task, index, data);
-                      *zip = old;
-                      LOG("Suara bank %d sound_%03d: %s", id - 6, index + 1, r ? "dipakai" : "gagal");
-                      if(r) return r;
-                  }
-              }
-              return TryLoadOrig(task, index, data);
-          }
-
           static void Scan(const std::string& dir, std::vector<Item>& items, int depth)
           {
               DIR* d = opendir(dir.c_str());
@@ -523,7 +434,6 @@ jobs:
                       if(p != std::string::npos) dataFiles[Lower(e->d_name)] = path.substr(p + 1);
                       continue;
                   }
-                  if(ext && !strcasecmp(ext, ".mp3")) { if(path.find("/sound/") != std::string::npos) AddSound(path, e->d_name); continue; }
                   if(ext && !strcasecmp(ext, ".png")) { pngFiles.push_back(path); continue; }
                   if(!ext || (strcasecmp(ext, ".dff") &&
                               strcasecmp(ext, ".col") && strcasecmp(ext, ".ifp"))) continue;
@@ -637,10 +547,10 @@ jobs:
               std::string files = aml->GetAndroidDataPath();
               std::string root = files + "/modloader";
               mkdir(root.c_str(), 0777);
-              for(const char* folder : {"anim", "skin", "weapon", "vegetation", "road", "toys", "vehicle", "environment", "hud", "map", "effect", "data", "sound", "sound/GENRL"})
+              for(const char* folder : {"anim", "skin", "weapon", "vegetation", "road", "toys", "vehicle", "environment", "hud", "map", "effect", "data"})
                   mkdir((root + "/" + folder).c_str(), 0777);
               logFile = fopen((root + "/modloader.log").c_str(), "w");
-              LOG("SGS ModLoader 1.6");
+              LOG("SGS ModLoader 1.7");
 
               std::vector<Item> items;
               Scan(root, items, 0);
@@ -666,18 +576,6 @@ jobs:
                   void* g = aml->GetLibHandle("libGTASA.so");
                   uintptr_t so = g ? aml->GetSym(g, "_Z12RwStreamOpen12RwStreamType18RwStreamAccessTypePKv") : 0;
                   if(so) { aml->Hook((void*)so, (void*)HookStreamOpen, (void**)&StreamOpenOrig); LOG("Hook ped.ifp terpasang"); }
-              }
-              if(!sounds.empty())
-              {
-                  void* g = aml->GetLibHandle("libGTASA.so");
-                  uintptr_t load = g ? aml->GetSym(g, "_ZN8LoadTask12TryLoadSoundEiR9SoundData") : 0;
-                  ZipCreate = g ? (void* (*)(const char*))aml->GetSym(g, "_Z14ZIP_FileCreatePKc") : NULL;
-                  if(load && ZipCreate && BuildSoundZip(files + "/" + SNDZIP))
-                  {
-                      aml->Hook((void*)load, (void*)HookTryLoadSound, (void**)&TryLoadOrig);
-                      LOG("Hook suara terpasang (%d suara)", (int)sounds.size());
-                  }
-                  else LOG("Suara mod gagal disiapkan");
               }
               if(items.empty()) return;
               if(!BuildImg(files + "/" + DISK, items)) { LOG("Gagal membuat gta3.img"); return; }
