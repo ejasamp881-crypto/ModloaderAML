@@ -32,7 +32,7 @@ jobs:
           #define STBI_ONLY_PNG
           #include "stb_image.h"
 
-          MYMOD(net.sgs.modloader, SGS ModLoader, 1.7, SGS)
+          MYMOD(net.sgs.modloader, SGS ModLoader, 1.8, SGS)
 
           struct Item { std::string path, name; uint32_t size; };
           #pragma pack(push, 1)
@@ -190,6 +190,8 @@ jobs:
           {
               int maks = 512;
               for(const char* f : {"/hud/", "/font/", "/radar/", "/map/", "/skin/"}) if(t.path.find(f) != std::string::npos) maks = 1024;
+              size_t n = t.path.rfind("/radar");
+              if(n != std::string::npos && isdigit((unsigned char)t.path[n + 6])) maks = 256;
               int w = 1, h = 1;
               while(w < t.w && w < maks) w *= 2;
               while(h < t.h && h < maks) h *= 2;
@@ -312,7 +314,7 @@ jobs:
           static void (*DrawSectionOrig)(int, int, int) = NULL;
           static int (*TextureDestroy)(void*) = NULL;
           static uintptr_t radarGot = 0; // penunjuk ke tabel radar yang dipakai game
-          static void HookDrawSection(int x, int y, int z)
+          static void PutRadar(int x, int y)
           {
               static bool dicatat = false;
               if(!dicatat) { dicatat = true; LOG("Radar digambar oleh game"); }
@@ -341,7 +343,19 @@ jobs:
                       }
                   }
               }
+          }
+          static void HookDrawSection(int x, int y, int z)
+          {
+              PutRadar(x, y);
               DrawSectionOrig(x, y, z);
+          }
+          // Peta besar (menu) menggambar semua petak lewat fungsi ini
+          struct MapRect { float a, b, c, d; };
+          static void (*DrawMapOrig)(int, int, MapRect, float) = NULL;
+          static void HookDrawMap(int x, int y, MapRect rect, float alpha)
+          {
+              PutRadar(x, y);
+              DrawMapOrig(x, y, rect, alpha);
           }
 
           static void InstallTextureHook(void* game)
@@ -363,7 +377,10 @@ jobs:
               TextureDestroy = (int (*)(void*))aml->GetSym(game, "_Z16RwTextureDestroyP9RwTexture");
               uintptr_t draw = aml->GetSym(game, "_ZN6CRadar16DrawRadarSectionEiii");
               radarGot = aml->GetLib("libGTASA.so") + 0x676E54;
-              if(draw && TextureDestroy && texs.count("radar00")) { aml->Hook((void*)draw, (void*)HookDrawSection, (void**)&DrawSectionOrig); LOG("Hook radar terpasang"); }
+              if(draw && TextureDestroy && texs.count("radar00")) { aml->Hook((void*)draw, (void*)HookDrawSection, (void**)&DrawSectionOrig); LOG("Hook radar terpasang");
+                  uintptr_t big = aml->GetSym(game, "_ZN6CRadar19DrawRadarSectionMapEii5CRectf");
+                  if(big) { aml->Hook((void*)big, (void*)HookDrawMap, (void**)&DrawMapOrig); LOG("Hook peta besar terpasang"); }
+              }
               LOG("Hook tekstur terpasang");
           }
 
@@ -550,7 +567,7 @@ jobs:
               for(const char* folder : {"anim", "skin", "weapon", "vegetation", "road", "toys", "vehicle", "environment", "hud", "map", "effect", "data"})
                   mkdir((root + "/" + folder).c_str(), 0777);
               logFile = fopen((root + "/modloader.log").c_str(), "w");
-              LOG("SGS ModLoader 1.7");
+              LOG("SGS ModLoader 1.8");
 
               std::vector<Item> items;
               Scan(root, items, 0);
