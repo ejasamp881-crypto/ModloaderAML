@@ -8,7 +8,7 @@ jobs:
       - name: Ambil SDK AML
         run: |
           git clone https://github.com/RusJJ/AndroidModLoader aml
-          git -C aml checkout 69451dcf99c00b25a666e40cebf990551bb6d145
+          git -C aml checkout 69451dcf99c00b25a666e|40cebf990551bb6d145
 
       - name: Ambil pembaca PNG
         run: |
@@ -17,7 +17,7 @@ jobs:
           cp stb/stb_image.h aml/
 
       - name: Tulis kode plugin
-        run: |
+        run: 
           cat > aml/plugin.cpp <<'CPP'
           #include <mod/amlmod.h>
           #include <mod/logger.h>
@@ -565,7 +565,7 @@ jobs:
               std::string files = aml->GetAndroidDataPath();
               std::string root = files + "/modloader";
               mkdir(root.c_str(), 0777);
-              for(const char* folder : {"anim", "skin", "weapon", "vegetation", "road", "toys", "vehicle", "environment", "hud", "map", "effect", "data"})
+              for(const char* folder : {"anim", "skin", "weapon", "vegetation", "road", "toys", "vehicle", "environment", "hud", "map", "effect", "data", "texture"})
                   mkdir((root + "/" + folder).c_str(), 0777);
               logFile = fopen((root + "/modloader.log").c_str(), "w");
               LOG("SGS ModLoader 1.0");
@@ -578,8 +578,14 @@ jobs:
               for(const char* old : {"/gta3.img", "/sgs.img", "/sound_genrl.osw", "/sound_genrl.osw.idx"})
                   remove((root + old).c_str());
               if(FILE* c = fopen((root + "/Modloader By @SugusHytam").c_str(), "a")) fclose(c);
-              if(FILE* ini = fopen((root + "/SGSmodloader.ini").c_str(), "r")) fclose(ini);
-              else if((ini = fopen((root + "/SGSmodloader.ini").c_str(), "w")))
+              // config disimpan di files/configs; yang lama dipindahkan supaya isinya tidak hilang
+              mkdir((files + "/configs").c_str(), 0777);
+              std::string cfg = files + "/configs/SGSmodloader.ini", lama = root + "/SGSmodloader.ini";
+              struct stat ada;
+              if(stat(cfg.c_str(), &ada) != 0) rename(lama.c_str(), cfg.c_str());
+              else remove(lama.c_str());
+              if(FILE* ini = fopen(cfg.c_str(), "r")) fclose(ini);
+              else if((ini = fopen(cfg.c_str(), "w")))
               {
                   fputs("CREDIT = @SugusHytam\nVERSION = 1.0\nPLATFORM = x32\n"
                         "OFFICIAL LINK = https://whatsapp.com/channel/0029VbDb9Yl6LwHckiSc662M\n", ini);
