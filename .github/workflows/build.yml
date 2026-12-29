@@ -32,7 +32,7 @@ jobs:
           #define STBI_ONLY_PNG
           #include "stb_image.h"
 
-          MYMOD(net.sgs.modloader, SGS ModLoader, 0.8, SGS)
+          MYMOD(net.sgs.modloader, SGS ModLoader, 1.2, SGS)
 
           struct Item { std::string path, name; uint32_t size; };
           #pragma pack(push, 1)
@@ -46,7 +46,7 @@ jobs:
           static const char* DISK = "modloader/gta3.img";  // nama file asli
 
           // ===== Pembaca tekstur: PNG dan TXD PC (D3D8/D3D9) =====
-          struct Tex { int w = 0, h = 0; std::vector<uint8_t> px; void* rw = NULL; };
+          struct Tex { int w = 0, h = 0; std::vector<uint8_t> px; void* rw = NULL; std::string path; long off = 0; uint32_t len = 0; bool png = false, gagal = false; };
           static std::map<std::string, Tex> texs;
 
           static std::string Lower(std::string s) { for(char& c : s) c = tolower((unsigned char)c); return s; }
@@ -118,7 +118,7 @@ jobs:
               const uint8_t* q = p + 88; const uint8_t* end = p + n;
               const uint8_t* pal = NULL;
               if(raster & 0x2000) { if(end - q < 1024) return false; pal = q; q += 1024; }
-              else if(raster & 0x4000) return false; // palet 4-bit belum didukung
+              else if(raster & 0x4000) { if(end - q < 128) return false; pal = q; q += 128; }
               if(end - q < 4) return false;
               size_t len = U32(q); q += 4;
               if(len > (size_t)(end - q)) return false;
@@ -127,6 +127,18 @@ jobs:
               if(dxt) return DecodeDXT(q, len, w, h, dxt, t.px.data());
 
               size_t bpp = pal ? 1 : depth / 8;
+              if(plat == 9 && (d3d == 50 || d3d == 51)) // L8 / A8L8
+              {
+                  size_t b = d3d == 50 ? 1 : 2;
+                  if(len < (size_t)w * h * b) return false;
+                  for(size_t i = 0; i < (size_t)w * h; ++i)
+                  {
+                      uint8_t* o = &t.px[i * 4];
+                      o[0] = o[1] = o[2] = q[i * b];
+                      o[3] = b == 2 ? q[i * b + 1] : 255;
+                  }
+                  return true;
+              }
               if((bpp != 1 && bpp != 2 && bpp != 4) || (bpp == 1 && !pal) || len < (size_t)w * h * bpp) return false;
               uint32_t fmt = raster & 0x0F00;
               for(size_t i = 0; i < (size_t)w * h; ++i)
@@ -139,40 +151,48 @@ jobs:
               return true;
           }
 
+          // Saat game dibuka hanya NAMA tekstur yang dicatat; isinya dibaca saat dipakai
           static int LoadTXD(const std::string& path)
           {
               FILE* f = fopen(path.c_str(), "rb");
               if(!f) return 0;
-              fseek(f, 0, SEEK_END); long size = ftell(f); fseek(f, 0, SEEK_SET);
-              if(size < 24 || size > 64 * 1024 * 1024) { fclose(f); return 0; }
-              std::vector<uint8_t> d(size);
-              bool ok = fread(d.data(), 1, size, f) == (size_t)size;
-              fclose(f);
-              if(!ok || U32(d.data()) != 0x16) return 0;
+              uint8_t h[12];
               int count = 0;
-              size_t o = 12;
-              while(o + 24 <= d.size())
+              if(fread(h, 1, 12, f) == 12 && U32(h) == 0x16)
               {
-                  uint32_t type = U32(&d[o]), len = U32(&d[o + 4]);
-                  if(len > d.size() - o - 12) break;
-                  if(type == 0x15 && len >= 12)
+                  long o = 12;
+                  uint8_t b[52]; // header Texture Native + header Struct + platform, filter, nama
+                  while(!fseek(f, o, SEEK_SET) && fread(b, 1, 12, f) == 12)
                   {
-                      size_t slen = U32(&d[o + 16]);
-                      std::string name; Tex t;
-                      if(slen <= len - 12 && DecodeNative(&d[o + 24], slen, name, t)) { texs.emplace(name, std::move(t)); ++count; }
-                      else LOG("Tekstur tidak didukung (mungkin bukan TXD PC): %s", path.c_str());
+                      uint32_t type = U32(b), len = U32(b + 4);
+                      if(len > 64 * 1024 * 1024) break;
+                      if(type == 0x15 && len >= 52 && fread(b + 12, 1, 40, f) == 40)
+                      {
+                          uint32_t slen = U32(b + 16), plat = U32(b + 24);
+                          if((plat == 8 || plat == 9) && slen <= len - 12)
+                          {
+                              Tex t; t.path = path; t.off = o + 24; t.len = slen;
+                              std::string name = Lower(std::string((const char*)b + 32, strnlen((const char*)b + 32, 20)));
+                              char full[33] = {0};
+                              if(!fseek(f, o + 32, SEEK_SET) && fread(full, 1, 32, f) == 32) name = Lower(full);
+                              if(name != "white") { texs.emplace(name, std::move(t)); ++count; }
+                          }
+                      }
+                      o += 12 + (long)len;
                   }
-                  o += 12 + len;
               }
+              fclose(f);
               return count;
           }
 
           // Ukuran diubah ke kelipatan 2 (maks 1024) supaya aman di GPU HP
           static void FitSize(Tex& t)
           {
+              int maks = 512;
+              for(const char* f : {"/hud/", "/font/", "/radar/", "/map/", "/skin/"}) if(t.path.find(f) != std::string::npos) maks = 1024;
               int w = 1, h = 1;
-              while(w < t.w && w < 1024) w *= 2;
-              while(h < t.h && h < 1024) h *= 2;
+              while(w < t.w && w < maks) w *= 2;
+              while(h < t.h && h < maks) h *= 2;
               if(w == t.w && h == t.h) return;
               std::vector<uint8_t> out((size_t)w * h * 4);
               for(int y = 0; y < h; ++y) for(int x = 0; x < w; ++x)
@@ -182,13 +202,33 @@ jobs:
 
           static bool LoadPNG(const std::string& path, const std::string& file)
           {
-              int w, h, comp;
-              uint8_t* img = stbi_load(path.c_str(), &w, &h, &comp, 4);
-              if(!img) return false;
-              Tex t; t.w = w; t.h = h; t.px.assign(img, img + (size_t)w * h * 4);
-              stbi_image_free(img);
-              texs[Lower(file.substr(0, file.size() - 4))] = std::move(t); // PNG menimpa TXD
+              std::string name = Lower(file.substr(0, file.size() - 4));
+              if(name == "white") return false;
+              Tex t; t.path = path; t.png = true;
+              texs[name] = std::move(t); // PNG menimpa TXD
               return true;
+          }
+
+          static bool Decode(Tex& t)
+          {
+              if(t.png)
+              {
+                  int w, h, comp;
+                  uint8_t* img = stbi_load(t.path.c_str(), &w, &h, &comp, 4);
+                  if(!img) return false;
+                  t.w = w; t.h = h; t.px.assign(img, img + (size_t)w * h * 4);
+                  stbi_image_free(img);
+                  return true;
+              }
+              FILE* f = fopen(t.path.c_str(), "rb");
+              if(!f) return false;
+              std::vector<uint8_t> d(t.len);
+              bool ok = !fseek(f, t.off, SEEK_SET) && fread(d.data(), 1, t.len, f) == t.len;
+              fclose(f);
+              std::string name;
+              ok = ok && DecodeNative(d.data(), d.size(), name, t);
+              if(!ok && d.size() >= 88) LOG("Format belum didukung: platform %u raster 0x%X d3d 0x%X depth %d", U32(&d[0]), U32(&d[72]), U32(&d[76]), d[84]);
+              return ok;
           }
 
           // ===== Pasang tekstur ke game =====
@@ -232,9 +272,10 @@ jobs:
                   if(it != texs.end())
                   {
                       Tex& t = it->second;
-                      if(!t.rw && !t.px.empty())
+                      if(!t.rw && !t.gagal)
                       {
-                          t.rw = MakeTexture(it->first, t);
+                          if(Decode(t)) t.rw = MakeTexture(it->first, t);
+                          t.gagal = !t.rw;
                           LOG(t.rw ? "Tekstur dipasang: %s" : "Gagal membuat tekstur: %s", it->first.c_str());
                           std::vector<uint8_t>().swap(t.px);
                       }
@@ -242,6 +283,29 @@ jobs:
                   }
               }
               return TextureRead(name, mask);
+          }
+
+          // Radar/map mengambil tekstur langsung dari database, tidak lewat RwTextureRead
+          static void* (*DbGetTexture)(const char*) = NULL;
+          static void* HookDbGetTexture(const char* name)
+          {
+              if(name)
+              {
+                  auto it = texs.find(Lower(name));
+                  if(it != texs.end())
+                  {
+                      Tex& t = it->second;
+                      if(!t.rw && !t.gagal)
+                      {
+                          if(Decode(t)) t.rw = MakeTexture(it->first, t);
+                          t.gagal = !t.rw;
+                          LOG(t.rw ? "Tekstur dipasang: %s" : "Gagal membuat tekstur: %s", it->first.c_str());
+                          std::vector<uint8_t>().swap(t.px);
+                      }
+                      if(t.rw) { ++*(int*)((char*)t.rw + 0x54); return t.rw; }
+                  }
+              }
+              return DbGetTexture(name);
           }
 
           static void InstallTextureHook(void* game)
@@ -258,10 +322,54 @@ jobs:
               uintptr_t read = aml->GetSym(game, "_Z13RwTextureReadPKcS0_");
               if(!read) { LOG("RwTextureRead tidak ketemu"); return; }
               aml->Hook((void*)read, (void*)HookTextureRead, (void**)&TextureRead);
+              uintptr_t db = aml->GetSym(game, "_ZN22TextureDatabaseRuntime10GetTextureEPKc");
+              if(db) aml->Hook((void*)db, (void*)HookDbGetTexture, (void**)&DbGetTexture);
               LOG("Hook tekstur terpasang");
           }
 
           static std::vector<std::string> txdFiles, pngFiles;
+
+          // File data (timecyc.dat, colorcyc.dat, handling.cfg, effects.fxp, dll) dialihkan saat game membukanya
+          static std::map<std::string, std::string> dataFiles; // nama file -> path relatif folder game
+          static int (*OpenOrig)(int, void**, const char*, int) = NULL;
+          static int HookFileOpen(int area, void** handle, const char* path, int access)
+          {
+              if(path && access == 0)
+              {
+                  const char* name = path;
+                  for(const char* c = path; *c; ++c) if(*c == '/' || *c == '\\') name = c + 1;
+                  auto it = dataFiles.find(Lower(name));
+                  if(it != dataFiles.end() && OpenOrig(area, handle, it->second.c_str(), access) == 0)
+                  {
+                      LOG("Data dipakai: %s", it->second.c_str());
+                      return 0;
+                  }
+              }
+              return OpenOrig(area, handle, path, access);
+          }
+
+          // ped.ifp dibaca game dari anim/ped.ifp (bukan dari IMG), lewat RwStreamOpen
+          static void* (*StreamOpenOrig)(int, int, const void*) = NULL;
+          static void* HookStreamOpen(int type, int access, const void* data)
+          {
+              if(type == 2 && access == 1 && data) // baca dari nama file
+              {
+                  const char* path = (const char*)data;
+                  const char* name = path;
+                  for(const char* c = path; *c; ++c) if(*c == '/' || *c == '\\') name = c + 1;
+                  if(!strcasecmp(name, "ped.ifp"))
+                  {
+                      auto it = dataFiles.find("ped.ifp");
+                      if(it != dataFiles.end())
+                      {
+                          void* st = StreamOpenOrig(type, access, it->second.c_str());
+                          LOG(st ? "ped.ifp dipakai: %s" : "ped.ifp gagal dibuka: %s", it->second.c_str());
+                          if(st) return st;
+                      }
+                  }
+              }
+              return StreamOpenOrig(type, access, data);
+          }
 
           static void Scan(const std::string& dir, std::vector<Item>& items, int depth)
           {
@@ -276,6 +384,13 @@ jobs:
                   if(S_ISDIR(st.st_mode)) { if(depth < 8) Scan(path, items, depth + 1); continue; }
                   const char* ext = strrchr(e->d_name, '.');
                   if(ext && !strcasecmp(ext, ".txd")) { txdFiles.push_back(path); continue; }
+                  if(ext && (!strcasecmp(ext, ".dat") || !strcasecmp(ext, ".cfg") || !strcasecmp(ext, ".fxp") ||
+                             !strcasecmp(ext, ".ide") || !strcasecmp(ext, ".ipl") || !strcasecmp(e->d_name, "ped.ifp")))
+                  {
+                      size_t p = path.find("/modloader/");
+                      if(p != std::string::npos) dataFiles[Lower(e->d_name)] = path.substr(p + 1);
+                      continue;
+                  }
                   if(ext && !strcasecmp(ext, ".png")) { pngFiles.push_back(path); continue; }
                   if(!ext || (strcasecmp(ext, ".dff") &&
                               strcasecmp(ext, ".col") && strcasecmp(ext, ".ifp"))) continue;
@@ -389,10 +504,10 @@ jobs:
               std::string files = aml->GetAndroidDataPath();
               std::string root = files + "/modloader";
               mkdir(root.c_str(), 0777);
-              for(const char* folder : {"anim", "skin", "weapon", "vegetation", "road", "toys", "vehicle", "environment"})
+              for(const char* folder : {"anim", "skin", "weapon", "vegetation", "road", "toys", "vehicle", "environment", "hud", "font", "radar", "map", "effect", "data", "sound", "sound/GENRL"})
                   mkdir((root + "/" + folder).c_str(), 0777);
               logFile = fopen((root + "/modloader.log").c_str(), "w");
-              LOG("SGS ModLoader 0.8");
+              LOG("SGS ModLoader 1.2");
 
               std::vector<Item> items;
               Scan(root, items, 0);
@@ -405,6 +520,18 @@ jobs:
               {
                   void* g = aml->GetLibHandle("libGTASA.so");
                   if(g) InstallTextureHook(g);
+              }
+              if(!dataFiles.empty())
+              {
+                  void* g = aml->GetLibHandle("libGTASA.so");
+                  uintptr_t open = g ? aml->GetSym(g, "_Z11OS_FileOpen14OSFileDataAreaPPvPKc16OSFileAccessType") : 0;
+                  if(open) { aml->Hook((void*)open, (void*)HookFileOpen, (void**)&OpenOrig); LOG("Hook data terpasang (%d file)", (int)dataFiles.size()); }
+              }
+              if(dataFiles.count("ped.ifp"))
+              {
+                  void* g = aml->GetLibHandle("libGTASA.so");
+                  uintptr_t so = g ? aml->GetSym(g, "_Z12RwStreamOpen12RwStreamType18RwStreamAccessTypePKv") : 0;
+                  if(so) { aml->Hook((void*)so, (void*)HookStreamOpen, (void**)&StreamOpenOrig); LOG("Hook ped.ifp terpasang"); }
               }
               if(items.empty()) return;
               if(!BuildImg(files + "/" + DISK, items)) { LOG("Gagal membuat gta3.img"); return; }
