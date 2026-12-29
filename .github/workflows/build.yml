@@ -16,6 +16,12 @@ jobs:
           git -C stb checkout 21866938dc8288aec83f31bb02e655a0d3847cd7
           cp stb/stb_image.h aml/
 
+      - name: Ambil pembaca MP3
+        run: |
+          git clone https://github.com/lieff/minimp3 minimp3
+          git -C minimp3 checkout 928adbca79502dbeb4cd6dc8194c31c36228e221
+          cp minimp3/minimp3.h aml/
+
       - name: Tulis kode plugin
         run: |
           cat > aml/plugin.cpp <<'CPP'
@@ -31,8 +37,10 @@ jobs:
           #define STB_IMAGE_IMPLEMENTATION
           #define STBI_ONLY_PNG
           #include "stb_image.h"
+          #define MINIMP3_IMPLEMENTATION
+          #include "minimp3.h"
 
-          MYMOD(net.sgs.modloader, SGS ModLoader, 1.5, SGS)
+          MYMOD(net.sgs.modloader, SGS ModLoader, 1.6, SGS)
 
           struct Item { std::string path, name; uint32_t size; };
           #pragma pack(push, 1)
@@ -390,6 +398,38 @@ jobs:
               sounds[{bank, sound}] = path;
           }
 
+          static void Put(std::vector<uint8_t>& o, uint32_t v, int n) { for(int i = 0; i < n; ++i) o.push_back(v >> (8 * i)); }
+
+          // MP3 -> WAV mono 16-bit. Hasil kosong = file dilewati, game pakai suara asli
+          static std::vector<uint8_t> Mp3ToWav(const std::vector<uint8_t>& mp3)
+          {
+              mp3dec_t dec; mp3dec_init(&dec);
+              mp3dec_frame_info_t info;
+              static short frame[MINIMP3_MAX_SAMPLES_PER_FRAME];
+              std::vector<short> pcm;
+              size_t o = 0; int rate = 0;
+              while(o < mp3.size() && pcm.size() < 2000000)
+              {
+                  int n = mp3dec_decode_frame(&dec, mp3.data() + o, (int)(mp3.size() - o), frame, &info);
+                  if(info.frame_bytes <= 0) break;
+                  o += info.frame_bytes;
+                  if(n <= 0) continue;
+                  rate = info.hz;
+                  for(int i = 0; i < n; ++i)
+                      pcm.push_back(info.channels == 2 ? (frame[i * 2] + frame[i * 2 + 1]) / 2 : frame[i]);
+              }
+              std::vector<uint8_t> w;
+              if(pcm.size() < 64 || rate <= 0) return w;
+              uint32_t bytes = pcm.size() * 2;
+              auto tag = [&](const char* t) { w.insert(w.end(), t, t + 4); };
+              tag("RIFF"); Put(w, 36 + bytes, 4); tag("WAVE"); tag("fmt "); Put(w, 16, 4);
+              Put(w, 1, 2); Put(w, 1, 2); Put(w, rate, 4); Put(w, rate * 2, 4); Put(w, 2, 2); Put(w, 16, 2);
+              tag("data"); Put(w, bytes, 4);
+              const uint8_t* p = (const uint8_t*)pcm.data();
+              w.insert(w.end(), p, p + bytes);
+              return w;
+          }
+
           static uint32_t Crc32(const std::vector<uint8_t>& d)
           {
               uint32_t c = 0xFFFFFFFFu;
@@ -397,7 +437,6 @@ jobs:
               return ~c;
           }
 
-          static void Put(std::vector<uint8_t>& o, uint32_t v, int n) { for(int i = 0; i < n; ++i) o.push_back(v >> (8 * i)); }
 
           static bool BuildSoundZip(const std::string& out)
           {
@@ -413,8 +452,11 @@ jobs:
                   bool ok = fread(d.data(), 1, size, f) == (size_t)size;
                   fclose(f);
                   if(!ok) continue;
+                  d = Mp3ToWav(d);
+                  if(d.empty()) { LOG("MP3 tidak bisa dibaca, dilewati: %s", it.second.c_str()); continue; }
+                  size = (long)d.size();
                   char name[64];
-                  snprintf(name, sizeof(name), "Bank_%03d/sound_%03d.mp3", it.first.first, it.first.second);
+                  snprintf(name, sizeof(name), "Bank_%03d/sound_%03d.wav", it.first.first, it.first.second);
                   uint32_t len = strlen(name), crc = Crc32(d), pos = zip.size();
                   Put(zip, 0x04034b50, 4); Put(zip, 10, 2); Put(zip, 0, 4); Put(zip, 0, 4);
                   Put(zip, crc, 4); Put(zip, size, 4); Put(zip, size, 4); Put(zip, len, 2); Put(zip, 0, 2);
@@ -598,7 +640,7 @@ jobs:
               for(const char* folder : {"anim", "skin", "weapon", "vegetation", "road", "toys", "vehicle", "environment", "hud", "map", "effect", "data", "sound", "sound/GENRL"})
                   mkdir((root + "/" + folder).c_str(), 0777);
               logFile = fopen((root + "/modloader.log").c_str(), "w");
-              LOG("SGS ModLoader 1.5");
+              LOG("SGS ModLoader 1.6");
 
               std::vector<Item> items;
               Scan(root, items, 0);
