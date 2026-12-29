@@ -8,7 +8,7 @@ jobs:
       - name: Ambil SDK AML
         run: |
           git clone https://github.com/RusJJ/AndroidModLoader aml
-          git -C aml checkout 69451dcf99c00b25a666e|40cebf990551bb6d145
+          git -C aml checkout 69451dcf99c00b25a666e40cebf990551bb6d145
 
       - name: Ambil pembaca PNG
         run: |
@@ -17,7 +17,7 @@ jobs:
           cp stb/stb_image.h aml/
 
       - name: Tulis kode plugin
-        run: 
+        run: |
           cat > aml/plugin.cpp <<'CPP'
           #include <mod/amlmod.h>
           #include <mod/logger.h>
