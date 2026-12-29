@@ -32,7 +32,7 @@ jobs:
           #define STBI_ONLY_PNG
           #include "stb_image.h"
 
-          MYMOD(net.sgs.modloader, SGS ModLoader, 1.8, SGS)
+          MYMOD(net.sgs.modloader, SGS ModLoader, 1.0, SugusHytam)
 
           struct Item { std::string path, name; uint32_t size; };
           #pragma pack(push, 1)
@@ -42,8 +42,8 @@ jobs:
           static FILE* logFile = NULL;
           #define LOG(...) do { if(logFile) { fprintf(logFile, __VA_ARGS__); fputc('\n', logFile); fflush(logFile); } } while(0)
           // Game mengambil nama database tekstur dari teks setelah '\\' (di sini: gta3)
-          static const char* IMG  = "modloader\\gta3.img"; // nama untuk game
-          static const char* DISK = "modloader/gta3.img";  // nama file asli
+          static const char* IMG  = "modloader/.cache\\gta3.img"; // nama untuk game
+          static const char* DISK = "modloader/.cache/gta3.img";  // nama file asli
 
           // ===== Pembaca tekstur: PNG dan TXD PC (D3D8/D3D9) =====
           struct Tex { int w = 0, h = 0; std::vector<uint8_t> px; void* rw = NULL; std::string path; long off = 0; uint32_t len = 0; bool png = false, gagal = false; };
@@ -537,6 +537,7 @@ jobs:
                       std::string root = gameRoot;
                       if(!root.empty() && root.back() != '/') root += '/';
                       mkdir((root + "modloader").c_str(), 0777);
+                      mkdir((root + "modloader/.cache").c_str(), 0777);
                       bisa = BuildImg(root + DISK, mods) && GameCanOpen();
                   }
                   int used = 0;
@@ -567,7 +568,23 @@ jobs:
               for(const char* folder : {"anim", "skin", "weapon", "vegetation", "road", "toys", "vehicle", "environment", "hud", "map", "effect", "data"})
                   mkdir((root + "/" + folder).c_str(), 0777);
               logFile = fopen((root + "/modloader.log").c_str(), "w");
-              LOG("SGS ModLoader 1.8");
+              LOG("SGS ModLoader 1.0");
+
+              mkdir((root + "/.cache").c_str(), 0777);
+              remove((files + "/.sgscache/gta3.img").c_str());
+              remove((files + "/.sgscache/gta3.img.idx").c_str());
+              remove((files + "/.sgscache").c_str());
+              // bersihkan file sisa versi lama
+              for(const char* old : {"/gta3.img", "/sgs.img", "/sound_genrl.osw", "/sound_genrl.osw.idx"})
+                  remove((root + old).c_str());
+              if(FILE* c = fopen((root + "/Modloader By @SugusHytam").c_str(), "a")) fclose(c);
+              if(FILE* ini = fopen((root + "/SGSmodloader.ini").c_str(), "r")) fclose(ini);
+              else if((ini = fopen((root + "/SGSmodloader.ini").c_str(), "w")))
+              {
+                  fputs("CREDIT = @SugusHytam\nVERSION = 1.0\nPLATFORM = x32\n"
+                        "OFFICIAL LINK = https://whatsapp.com/channel/0029VbDb9Yl6LwHckiSc662M\n", ini);
+                  fclose(ini);
+              }
 
               std::vector<Item> items;
               Scan(root, items, 0);
