@@ -46,7 +46,7 @@ jobs:
           static const char* DISK = "modloader/.cache/gta3.img";  // nama file asli
 
           // ===== Pembaca tekstur: PNG dan TXD PC (D3D8/D3D9) =====
-          struct Tex { int w = 0, h = 0; std::vector<uint8_t> px; void* rw = NULL; std::string path; long off = 0; uint32_t len = 0; bool png = false, gagal = false; std::string scope; };
+          struct Tex { int w = 0, h = 0; std::vector<uint8_t> px; void* rw = NULL; std::string path; long off = 0; uint32_t len = 0; bool png = false, gagal = false, dicatat = false; int slot = -1; std::string scope; };
           // Satu nama boleh punya beberapa tekstur, masing-masing punya jalur (nama TXD) sendiri
           static std::multimap<std::string, Tex> texs;
 
@@ -56,7 +56,9 @@ jobs:
           {
               for(const char* f : {"/hud/", "/font/", "/radar/", "/map/", "/effect/"})
                   if(path.find(f) != std::string::npos) return "";
-              if(nama == "vehicle" || nama == "particle") return ""; // dipakai bersama
+              for(const char* k : {"skin", "weapon", "vehicle", "particle", "vegetation", "road", "toys",
+                                    "environment", "texture", "data", "anim", "modloader"})
+                  if(nama == k) return ""; // folder kategori / tekstur bersama
               return nama;
           }
 
@@ -318,11 +320,38 @@ jobs:
               for(auto it = r.first; it != r.second; ++it)
               {
                   if(it->second.scope.empty()) { umum = it; continue; }
-                  int slot = FindTxdSlot ? FindTxdSlot(it->second.scope.c_str()) : -1;
+                  if(it->second.slot < 0 && FindTxdSlot) it->second.slot = FindTxdSlot(it->second.scope.c_str());
+                  int slot = it->second.slot;
                   if(slot < 0) bebas = it; // nama file bukan TXD game: berlaku umum
                   else if(slot == txdSekarang) return it;
               }
-              return umum != texs.end() ? umum : bebas;
+              auto hasil = umum != texs.end() ? umum : bebas;
+              if(hasil == texs.end() && r.first != r.second && !r.first->second.dicatat)
+              {
+                  r.first->second.dicatat = true;
+                  LOG("Khusus %s.txd: %s", r.first->second.scope.c_str(), r.first->first.c_str());
+              }
+              return hasil;
+          }
+
+          static void* Pakai(const std::string& nama, Tex& t)
+          {
+              if(!t.rw && !t.gagal)
+              {
+                  if(Decode(t)) t.rw = MakeTexture(nama, t);
+                  t.gagal = !t.rw;
+                  if(!t.rw) LOG("Gagal membuat tekstur: %s", nama.c_str());
+                  std::vector<uint8_t>().swap(t.px);
+              }
+              if(t.rw) ++*(int*)((char*)t.rw + 0x54);
+              return t.rw;
+          }
+
+          // Tekstur mod milik model lain, dipakai hanya kalau game tidak punya tekstur itu
+          static void* Cadangan(const char* name)
+          {
+              auto r = texs.equal_range(Lower(name));
+              return r.first == r.second ? NULL : Pakai(r.first->first, r.first->second);
           }
 
           static void* HookTextureRead(const char* name, const char* mask)
@@ -330,20 +359,11 @@ jobs:
               if(name)
               {
                   auto it = Pilih(name);
-                  if(it != texs.end())
-                  {
-                      Tex& t = it->second;
-                      if(!t.rw && !t.gagal)
-                      {
-                          if(Decode(t)) t.rw = MakeTexture(it->first, t);
-                          t.gagal = !t.rw;
-                          LOG(t.rw ? "Tekstur dipasang: %s" : "Gagal membuat tekstur: %s", it->first.c_str());
-                          std::vector<uint8_t>().swap(t.px);
-                      }
-                      if(t.rw) { ++*(int*)((char*)t.rw + 0x54); return t.rw; }
-                  }
+                  if(it != texs.end()) if(void* t = Pakai(it->first, it->second)) return t;
               }
-              return TextureRead(name, mask);
+              void* asli = TextureRead(name, mask);
+              if(!asli && name) return Cadangan(name);
+              return asli;
           }
 
           // Radar/map mengambil tekstur langsung dari database, tidak lewat RwTextureRead
@@ -353,18 +373,7 @@ jobs:
               if(name)
               {
                   auto it = Pilih(name);
-                  if(it != texs.end())
-                  {
-                      Tex& t = it->second;
-                      if(!t.rw && !t.gagal)
-                      {
-                          if(Decode(t)) t.rw = MakeTexture(it->first, t);
-                          t.gagal = !t.rw;
-                          LOG(t.rw ? "Tekstur dipasang: %s" : "Gagal membuat tekstur: %s", it->first.c_str());
-                          std::vector<uint8_t>().swap(t.px);
-                      }
-                      if(t.rw) { ++*(int*)((char*)t.rw + 0x54); return t.rw; }
-                  }
+                  if(it != texs.end()) if(void* t = Pakai(it->first, it->second)) return t;
               }
               return DbGetTexture(name);
           }
@@ -537,7 +546,7 @@ jobs:
               closedir(d);
           }
 
-          static bool BuildImg(const std::string& out, const std::vector<Item>& items)
+          static bool TulisImg(const std::string& out, const std::vector<Item>& items)
           {
               FILE* f = fopen(out.c_str(), "wb");
               if(!f) return false;
@@ -573,6 +582,30 @@ jobs:
               }
               if(fclose(f) != 0) ok = false;
               return ok;
+          }
+
+          static bool BuildImg(const std::string& out, const std::vector<Item>& items)
+          {
+              std::string tanda;
+              for(const Item& i : items)
+              {
+                  struct stat st = {};
+                  stat(i.path.c_str(), &st);
+                  tanda += i.path + "|" + std::to_string((long long)st.st_size) + "|" + std::to_string((long long)st.st_mtime) + "\n";
+              }
+              std::string cek = out + ".sig", lama;
+              if(FILE* f = fopen(cek.c_str(), "rb"))
+              {
+                  char buf[4096]; size_t n;
+                  while((n = fread(buf, 1, sizeof(buf), f)) > 0) lama.append(buf, n);
+                  fclose(f);
+              }
+              struct stat img;
+              if(lama == tanda && stat(out.c_str(), &img) == 0) return true; // tidak ada perubahan
+              remove(cek.c_str());
+              if(!TulisImg(out, items)) return false;
+              if(FILE* f = fopen(cek.c_str(), "wb")) { fwrite(tanda.data(), 1, tanda.size(), f); fclose(f); }
+              return true;
           }
 
           static int (*AddImageToList)(const char*, bool) = NULL;
@@ -664,10 +697,9 @@ jobs:
               std::vector<Item> items;
               Scan(root, items, 0);
               LOG("Jumlah file mod: %d", (int)items.size());
-              for(const Item& i : items) LOG("Mod: %s", i.path.c_str());
-              for(const std::string& p : txdFiles) LOG("TXD: %s (%d tekstur)", p.c_str(), LoadTXD(p));
+              for(const std::string& p : txdFiles) if(!LoadTXD(p)) LOG("TXD tidak terbaca: %s", p.c_str());
               for(const std::string& p : pngFiles)
-                  LOG(LoadPNG(p, p.substr(p.rfind('/') + 1)) ? "PNG: %s" : "PNG rusak: %s", p.c_str());
+                  if(!LoadPNG(p, p.substr(p.rfind('/') + 1))) LOG("PNG dilewati: %s", p.c_str());
               if(!texs.empty())
               {
                   void* g = aml->GetLibHandle("libGTASA.so");
