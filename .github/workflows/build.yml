@@ -46,10 +46,30 @@ jobs:
           static const char* DISK = "modloader/.cache/gta3.img";  // nama file asli
 
           // ===== Pembaca tekstur: PNG dan TXD PC (D3D8/D3D9) =====
-          struct Tex { int w = 0, h = 0; std::vector<uint8_t> px; void* rw = NULL; std::string path; long off = 0; uint32_t len = 0; bool png = false, gagal = false; };
-          static std::map<std::string, Tex> texs;
+          struct Tex { int w = 0, h = 0; std::vector<uint8_t> px; void* rw = NULL; std::string path; long off = 0; uint32_t len = 0; bool png = false, gagal = false; std::string scope; };
+          // Satu nama boleh punya beberapa tekstur, masing-masing punya jalur (nama TXD) sendiri
+          static std::multimap<std::string, Tex> texs;
 
           static std::string Lower(std::string s) { for(char& c : s) c = tolower((unsigned char)c); return s; }
+          // "" = berlaku global; selain itu hanya untuk model dengan nama TXD tersebut
+          static std::string Jalur(const std::string& path, const std::string& nama)
+          {
+              for(const char* f : {"/hud/", "/font/", "/radar/", "/map/", "/effect/"})
+                  if(path.find(f) != std::string::npos) return "";
+              if(nama == "vehicle" || nama == "particle") return ""; // dipakai bersama
+              return nama;
+          }
+
+          // true = baru, false = sudah ada di jalur yang sama
+          static bool Tambah(const std::string& name, const Tex& t, bool timpa)
+          {
+              auto r = texs.equal_range(name);
+              for(auto it = r.first; it != r.second; ++it)
+                  if(it->second.scope == t.scope) { if(timpa) it->second = t; return false; }
+              texs.emplace(name, t);
+              return true;
+          }
+
           static uint32_t U32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; }
           static uint16_t U16(const uint8_t* p) { uint16_t v; memcpy(&v, p, 2); return v; }
 
@@ -177,14 +197,17 @@ jobs:
                               if(!fseek(f, o + 32, SEEK_SET) && fread(full, 1, 32, f) == 32) name = Lower(full);
                               if(name != "white")
                               {
+                                  std::string file = path.substr(path.rfind('/') + 1);
+                                  std::string stem = Lower(file.substr(0, file.size() - 4));
                                   // Ikon senjata: game mencari "<model>icon", jadi ikuti NAMA FILE txd
                                   if(name.size() > 4 && name.compare(name.size() - 4, 4, "icon") == 0)
                                   {
-                                      std::string file = path.substr(path.rfind('/') + 1);
-                                      std::string alias = Lower(file.substr(0, file.size() - 4)) + "icon";
-                                      if(alias != name) { texs[alias] = t; LOG("Ikon %s dipakai untuk %s", name.c_str(), alias.c_str()); }
+                                      t.scope = "";
+                                      std::string alias = stem + "icon";
+                                      if(alias != name) { Tambah(alias, t, true); LOG("Ikon %s dipakai untuk %s", name.c_str(), alias.c_str()); }
                                   }
-                                  if(!texs.emplace(name, std::move(t)).second) LOG("Nama tekstur dobel: %s (%s)", name.c_str(), path.c_str());
+                                  else t.scope = Jalur(path, stem);
+                                  if(!Tambah(name, t, false)) LOG("Nama tekstur dobel: %s (%s)", name.c_str(), path.c_str());
                                   ++count;
                               }
                           }
@@ -218,7 +241,9 @@ jobs:
               std::string name = Lower(file.substr(0, file.size() - 4));
               if(name == "white") return false;
               Tex t; t.path = path; t.png = true;
-              texs[name] = std::move(t); // PNG menimpa TXD
+              size_t akhir = path.rfind('/'), awal = path.rfind('/', akhir - 1);
+              t.scope = Jalur(path, Lower(path.substr(awal + 1, akhir - awal - 1)));
+              Tambah(name, t, true); // PNG menimpa TXD di jalur yang sama
               return true;
           }
 
@@ -277,11 +302,34 @@ jobs:
               return tex;
           }
 
+          // TXD yang sedang dipakai game saat memuat model
+          static int txdSekarang = -1;
+          static int  (*FindTxdSlot)(const char*) = NULL;
+          static void (*SetTxdOrig)(int, const char*) = NULL;
+          static void HookSetTxd(int slot, const char* db) { txdSekarang = slot; SetTxdOrig(slot, db); }
+          static void (*PopTxdOrig)() = NULL;
+          static void HookPopTxd() { txdSekarang = -1; PopTxdOrig(); }
+
+          // Utamakan tekstur milik model yang sedang dimuat; yang milik model lain tidak dipakai
+          static std::multimap<std::string, Tex>::iterator Pilih(const char* name)
+          {
+              auto r = texs.equal_range(Lower(name));
+              auto umum = texs.end(), bebas = texs.end();
+              for(auto it = r.first; it != r.second; ++it)
+              {
+                  if(it->second.scope.empty()) { umum = it; continue; }
+                  int slot = FindTxdSlot ? FindTxdSlot(it->second.scope.c_str()) : -1;
+                  if(slot < 0) bebas = it; // nama file bukan TXD game: berlaku umum
+                  else if(slot == txdSekarang) return it;
+              }
+              return umum != texs.end() ? umum : bebas;
+          }
+
           static void* HookTextureRead(const char* name, const char* mask)
           {
               if(name)
               {
-                  auto it = texs.find(Lower(name));
+                  auto it = Pilih(name);
                   if(it != texs.end())
                   {
                       Tex& t = it->second;
@@ -304,7 +352,7 @@ jobs:
           {
               if(name)
               {
-                  auto it = texs.find(Lower(name));
+                  auto it = Pilih(name);
                   if(it != texs.end())
                   {
                       Tex& t = it->second;
@@ -380,6 +428,16 @@ jobs:
               GET(RasterSetFromImage, "_Z20RwRasterSetFromImageP8RwRasterP7RwImage")
               GET(TextureCreate, "_Z15RwTextureCreateP8RwRaster")
               #undef GET
+              FindTxdSlot = (int (*)(const char*))aml->GetSym(game, "_ZN9CTxdStore11FindTxdSlotEPKc");
+              uintptr_t setTxd = aml->GetSym(game, "_ZN9CTxdStore13SetCurrentTxdEiPKc");
+              uintptr_t popTxd = aml->GetSym(game, "_ZN9CTxdStore13PopCurrentTxdEv");
+              if(FindTxdSlot && setTxd && popTxd)
+              {
+                  aml->Hook((void*)setTxd, (void*)HookSetTxd, (void**)&SetTxdOrig);
+                  aml->Hook((void*)popTxd, (void*)HookPopTxd, (void**)&PopTxdOrig);
+                  LOG("Jalur tekstur aktif");
+              }
+              else FindTxdSlot = NULL;
               uintptr_t read = aml->GetSym(game, "_Z13RwTextureReadPKcS0_");
               if(!read) { LOG("RwTextureRead tidak ketemu"); return; }
               aml->Hook((void*)read, (void*)HookTextureRead, (void**)&TextureRead);
