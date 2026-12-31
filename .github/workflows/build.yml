@@ -175,7 +175,18 @@ jobs:
                               std::string name = Lower(std::string((const char*)b + 32, strnlen((const char*)b + 32, 20)));
                               char full[33] = {0};
                               if(!fseek(f, o + 32, SEEK_SET) && fread(full, 1, 32, f) == 32) name = Lower(full);
-                              if(name != "white") { texs.emplace(name, std::move(t)); ++count; }
+                              if(name != "white")
+                              {
+                                  // Ikon senjata: game mencari "<model>icon", jadi ikuti NAMA FILE txd
+                                  if(name.size() > 4 && name.compare(name.size() - 4, 4, "icon") == 0)
+                                  {
+                                      std::string file = path.substr(path.rfind('/') + 1);
+                                      std::string alias = Lower(file.substr(0, file.size() - 4)) + "icon";
+                                      if(alias != name) { texs[alias] = t; LOG("Ikon %s dipakai untuk %s", name.c_str(), alias.c_str()); }
+                                  }
+                                  if(!texs.emplace(name, std::move(t)).second) LOG("Nama tekstur dobel: %s (%s)", name.c_str(), path.c_str());
+                                  ++count;
+                              }
                           }
                       }
                       o += 12 + (long)len;
